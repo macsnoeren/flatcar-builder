@@ -70,6 +70,36 @@ def validate_deployment(dep: Deployment) -> None:
     roles = diode_roles(dep)
     for node in dep.nodes:
         validate_node(node, roles)
+        validate_auto_updates(node, roles)
+
+
+def validate_auto_updates(node: Node, roles: dict) -> None:
+    """flatcar_updates.automatic only on a node that can reach an update server.
+
+    Checked here because only here are the diode roles known. A node behind a
+    diode has no way out by design; switched on there by mistake, update-engine
+    would retry forever with nobody watching, and the os bundle — the only way
+    such a node can be updated — would no longer be the only thing that
+    changes its OS.
+    """
+    if not node.auto_updates:
+        return
+    where = f"nodes/{node.name}/node.yml: flatcar_updates.automatic"
+    for (name, _iface), role in sorted(roles.items(), key=lambda kv: kv[0]):
+        if name == node.name and not role.sending:
+            raise ConfigError(where, f"{node.name} receives diode link {role.link.name!r} and cannot reach "
+                                     "an update server; leave automatic updates off and update it with an "
+                                     "os bundle")
+    # Not proof that the update server is reachable (a firewall can still be in
+    # the way), but without a default route it certainly is not.
+    for iface in node.interfaces:
+        if (node.name, iface.name) in roles:
+            continue
+        if iface.mode in ("dhcp", "dhcp4", "dhcp6") or iface.gateways:
+            return
+    raise ConfigError(where, f"{node.name} has no interface that can carry a default route (dhcp, dhcp4, dhcp6, "
+                             "or gateways on an interface that is not a diode) and so cannot reach an update "
+                             "server")
 
 
 def validate_node(node: Node, roles: dict) -> None:

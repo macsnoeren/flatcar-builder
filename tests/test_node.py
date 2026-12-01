@@ -13,10 +13,33 @@ import time
 
 from builder import NODE_DIR
 
+import yaml
+
 from .helpers import STUBS, Scratch
-from .test_bundle import Base
+from .test_bundle import Base, stack_node
 
 WATCH = NODE_DIR / "rootfs/opt/bin/watch-install.sh"
+POLICY = NODE_DIR / "lib/disable-auto-updates.sh"
+UPDATE_UNITS = ["update-engine.service", "locksmithd.service", "systemd-sysupdate.service",
+                "systemd-sysupdate.timer", "systemd-sysupdate-reboot.service", "systemd-sysupdate-reboot.timer"]
+SYSUPDATE_UNITS = UPDATE_UNITS[2:]
+
+
+def states(**changes):
+    """STUB_UNIT_STATES for a node that is in the "on" state, with changes (unit name, '_' for '-' and '.')."""
+    st = {"update-engine.service": "enabled:active", "locksmithd.service": "enabled:active"}
+    st.update({u: "masked:inactive" for u in SYSUPDATE_UNITS})
+    for k, v in changes.items():
+        st[next(u for u in UPDATE_UNITS if u.replace("-", "_").replace(".", "_") == k)] = v
+    return " ".join(f"{u}={v}" for u, v in st.items())
+
+
+GOOD_ON = states()
+WINDOW = {"FLATCAR_REBOOT_WINDOW_START": "Sun 04:00", "FLATCAR_REBOOT_WINDOW_LENGTH": "1h"}
+
+
+def lines_starting(log, prefix):
+    return [l for l in log.splitlines() if l.startswith(prefix)]
 HEALTH = NODE_DIR / "rootfs/opt/bin/health-check.sh"
 
 
@@ -203,6 +226,315 @@ class OsUpdate(NodeBase):
         r = self.install(x, check=False, STUB_FLATCAR_UPDATE_RC=1)
         self.assertEqual(r.returncode, 1)
         self.assertNotIn("systemctl reboot", self.stub_log())
+
+
+class UpdatePolicy(Scratch):
+    """lib/disable-auto-updates.sh against a scratch root."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "root"
+        self.conf = self.root / "etc/flatcar/update.conf"
+
+    def policy(self, *args, check=True, **env):
+        self.log.write_text("")
+        return self.run_script(POLICY, *args, root=self.root, check=check, **env)
+
+    def test_off_masks_all_six(self):
+        self.policy()
+        log = self.stub_log().splitlines()
+        for unit in UPDATE_UNITS:
+            for verb in ("stop", "disable", "mask"):
+                self.assertIn(f"systemctl {verb} {unit}", log)
+        self.assertNotIn("unmask", self.stub_log())
+
+    def test_off_writes_one_server_and_one_strategy(self):
+        self.conf.parent.mkdir(parents=True)
+        self.conf.write_text("GROUP=beta\nSERVER=foo\nREBOOT_STRATEGY=reboot\n")
+        self.policy()
+        self.assertEqual(self.conf.read_text(), "GROUP=beta\nSERVER=disabled\nREBOOT_STRATEGY=off\n")
+
+    def test_off_is_idempotent(self):
+        self.policy()
+        first = self.conf.read_text()
+        self.policy()
+        self.assertEqual(self.conf.read_text(), first)
+        self.assertEqual(first.count("SERVER=disabled"), 1)
+
+    # -- on (3.1) -------------------------------------------------------------
+
+    def on(self, *args, **env):
+        return self.policy(*args, FLATCAR_AUTO_UPDATES=1, STUB_UNIT_STATES=GOOD_ON, **env)
+
+    def installed_off(self):
+        self.conf.parent.mkdir(parents=True, exist_ok=True)
+        self.conf.write_text("GROUP=stable\nSERVER=disabled\nREBOOT_STRATEGY=off\n")
+
+    def test_on_unmasks_two_and_masks_sysupdate(self):
+        self.on()
+        log = self.stub_log().splitlines()
+        for unit in ("update-engine.service", "locksmithd.service"):
+            self.assertIn(f"systemctl unmask {unit}", log)
+            self.assertIn(f"systemctl enable {unit}", log)
+            self.assertNotIn(f"systemctl mask {unit}", log)
+            self.assertNotIn(f"systemctl stop {unit}", log)
+        for unit in SYSUPDATE_UNITS:
+            self.assertIn(f"systemctl mask {unit}", log)
+
+    def test_on_conf(self):
+        self.installed_off()
+        self.on()
+        self.assertEqual(self.conf.read_text(), "GROUP=stable\n")
+
+    def test_on_conf_with_window(self):
+        self.installed_off()
+        self.on(**WINDOW)
+        self.assertEqual(self.conf.read_text(), "GROUP=stable\nLOCKSMITHD_REBOOT_WINDOW_START=Sun 04:00\n"
+                                                "LOCKSMITHD_REBOOT_WINDOW_LENGTH=1h\n")
+
+    def test_on_is_idempotent(self):
+        self.installed_off()
+        self.on(**WINDOW)
+        first = self.conf.read_text()
+        self.on(**WINDOW)
+        self.assertEqual(self.conf.read_text(), first)
+        # Nothing changed the second time, so nothing is restarted.
+        self.assertIn("systemctl start update-engine.service", self.stub_log())
+        self.assertNotIn("systemctl restart", self.stub_log())
+
+    def test_changed_conf_restarts_both(self):
+        self.installed_off()
+        self.on()
+        log = self.stub_log()
+        self.assertIn("systemctl restart update-engine.service", log)
+        self.assertIn("systemctl restart locksmithd.service", log)
+
+    def test_hold_leaves_locksmithd_stopped(self):
+        self.installed_off()
+        self.on(FLATCAR_HOLD_REBOOTS=1)
+        log = self.stub_log()
+        self.assertIn("systemctl restart update-engine.service", log)
+        self.assertNotIn("start locksmithd", log)
+        self.assertIn("systemctl stop locksmithd.service", log)
+
+    def test_switching_ends_where_a_fresh_node_starts(self):
+        # off -> on (with a window) is a fresh "on" ...
+        self.installed_off()
+        self.on(**WINDOW)
+        switched_on = self.conf.read_text()
+        self.conf.write_text("GROUP=stable\n")
+        self.on(**WINDOW)
+        self.assertEqual(self.conf.read_text(), switched_on)
+        # ... and on -> off is a fresh "off": the window lines go too.
+        self.policy()
+        self.assertEqual(self.conf.read_text(), "GROUP=stable\nSERVER=disabled\nREBOOT_STRATEGY=off\n")
+        log = self.stub_log().splitlines()
+        self.assertIn("systemctl mask update-engine.service", log)
+        self.assertIn("systemctl mask locksmithd.service", log)
+
+    def test_reads_the_bundle_env_next_to_it(self):
+        # Run by hand from an extracted bundle: ../bundle.env decides.
+        b = self.tmp / "bundle"
+        (b / "lib").mkdir(parents=True)
+        (b / "lib/disable-auto-updates.sh").write_text(POLICY.read_text())
+        (b / "bundle.env").write_text("BUNDLE='x'\nFLATCAR_AUTO_UPDATES='1'\n")
+        self.installed_off()
+        self.log.write_text("")
+        self.run_script(b / "lib/disable-auto-updates.sh", root=self.root, STUB_UNIT_STATES=GOOD_ON)
+        self.assertEqual(self.conf.read_text(), "GROUP=stable\n")
+        self.assertIn("systemctl unmask update-engine.service", self.stub_log())
+
+    # -- verification (3.2) ---------------------------------------------------
+
+    def verify(self, auto, unit_states, unit_files=""):
+        env = {"STUB_UNIT_STATES": unit_states, "STUB_UNIT_FILES": unit_files}
+        if auto:
+            env["FLATCAR_AUTO_UPDATES"] = 1
+        return self.policy("--verify-only", check=False, **env)
+
+    FILES_ON = ("update-engine.service enabled enabled\nlocksmithd.service enabled enabled\n"
+                "systemd-sysupdate.timer masked enabled\n")
+
+    def test_verify_on_is_good(self):
+        r = self.verify(True, GOOD_ON, self.FILES_ON)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("STILL ENABLED", r.stdout)
+        self.assertIn("Automatic Flatcar updates are on, as configured", r.stdout)
+        self.assertEqual(self.stub_log().count("systemctl mask"), 0)        # --verify-only changes nothing
+
+    def test_verify_on_with_locksmithd_held_is_good(self):
+        r = self.verify(True, states(locksmithd_service="enabled:inactive"), self.FILES_ON)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_verify_on_masked_update_engine_fails(self):
+        r = self.verify(True, states(update_engine_service="masked:inactive"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("configured on, but the update units are not in that state", r.stderr)
+
+    def test_verify_on_absent_update_engine_fails(self):
+        st = " ".join(e for e in GOOD_ON.split() if not e.startswith("update-engine"))
+        self.assertEqual(self.verify(True, st).returncode, 1)
+
+    def test_verify_on_unmasked_sysupdate_fails(self):
+        r = self.verify(True, states(systemd_sysupdate_timer="enabled:active"),
+                        self.FILES_ON.replace("systemd-sysupdate.timer masked", "systemd-sysupdate.timer enabled"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("STILL ENABLED systemd-sysupdate.timer", r.stdout)
+        self.assertNotIn("STILL ENABLED update-engine", r.stdout)
+
+    def test_verify_off_enabled_update_engine_fails(self):
+        r = self.verify(False, states(locksmithd_service="masked:inactive"), self.FILES_ON)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("STILL ENABLED update-engine.service", r.stdout)
+        self.assertIn("still reachable", r.stderr)
+
+
+class AutoUpdatesInstall(NodeBase):
+    """install.sh on a node with flatcar_updates.automatic."""
+
+    def bundle(self, *args):
+        # Bundle names go by the minute: the same bundle twice in one test
+        # would otherwise land on the same tar.
+        for t in self.bundles():
+            t.unlink()
+        return super().bundle(*args)
+
+    def switch(self, value):
+        self.write("nodes/test-node/node.yml", yaml.safe_dump(stack_node(flatcar_updates=value), sort_keys=False))
+
+    def os_release(self, version):
+        (self.root / "etc/os-release").write_text(f'NAME="Flatcar Container Linux"\nVERSION_ID={version}\n')
+
+    def install_log(self):
+        return (self.root / "var/log/install.log").read_text()
+
+    # -- 3.1 / 3.3 -----------------------------------------------------------
+
+    def test_full_bundle_switches_on(self):
+        self.switch({"automatic": True})
+        self.install(self.bundle("--mode", "app"), STUB_UNIT_STATES=GOOD_ON)
+        self.assertEqual((self.root / "etc/flatcar/update.conf").read_text(), "GROUP=stable\n")
+        self.assertIn("systemctl unmask update-engine.service", self.stub_log())
+        log = self.install_log()
+        self.assertIn("[install] automatic Flatcar updates are on, as configured", log)
+        self.assertNotIn("WARNING", log)
+
+    def test_app_bundle_switches_on_and_back(self):
+        # Installed with the option off, then one bundle of a single app.
+        self.install(self.bundle("--mode", "app"))
+        self.assertIn("SERVER=disabled", (self.root / "etc/flatcar/update.conf").read_text())
+        self.switch({"automatic": True, "reboot_window": {"start": "Sun 04:00", "length": "1h"}})
+        time.sleep(0.01)
+        self.install(self.bundle("--mode", "app", "--app", "db"), STUB_UNIT_STATES=GOOD_ON)
+        self.assertEqual((self.root / "etc/flatcar/update.conf").read_text(),
+                         "GROUP=stable\nLOCKSMITHD_REBOOT_WINDOW_START=Sun 04:00\nLOCKSMITHD_REBOOT_WINDOW_LENGTH=1h\n")
+        self.assertIn("systemctl unmask locksmithd.service", self.stub_log())
+        self.switch({"automatic": False})
+        time.sleep(0.01)
+        self.install(self.bundle("--mode", "app", "--app", "db"))
+        self.assertEqual((self.root / "etc/flatcar/update.conf").read_text(),
+                         "GROUP=stable\nSERVER=disabled\nREBOOT_STRATEGY=off\n")
+        self.assertIn("systemctl mask update-engine.service", self.stub_log().splitlines())
+
+    def test_warning_only_when_the_units_are_wrong(self):
+        self.switch({"automatic": True})
+        self.install(self.bundle("--mode", "app"), STUB_UNIT_STATES=states(update_engine_service="masked:inactive"))
+        log = self.install_log()
+        self.assertIn("WARNING: automatic Flatcar updates are configured on, but the update units are not", log)
+        self.assertNotIn("are on, as configured", log)
+
+    def test_off_keeps_its_line(self):
+        self.install(self.bundle("--mode", "app"))
+        log = self.install_log()
+        self.assertIn("[install] no automatic OS update or update-triggered reboot is active", log)
+        self.assertNotIn("automatic Flatcar updates are on", log)
+
+    def test_dry_run_lines(self):
+        x = self.bundle("--mode", "app")
+        self.assertIn("DRY RUN: would disable automatic updates, run lib/update-app.sh",
+                      self.install(x, "--dry-run").stdout)
+        self.switch({"automatic": True})
+        time.sleep(0.01)
+        x = self.bundle("--mode", "app")
+        r = self.install(x, "--dry-run")
+        self.assertIn("DRY RUN: would hold locksmithd, leave automatic Flatcar updates on, run lib/update-app.sh",
+                      r.stdout)
+        self.assertEqual(self.stub_log(), "")
+
+    # -- 3.4 -----------------------------------------------------------------
+
+    def test_locksmithd_is_held_during_the_install(self):
+        self.switch({"automatic": True})
+        self.install(self.bundle("--mode", "app"), STUB_UNIT_STATES=GOOD_ON)
+        log = self.stub_log().splitlines()
+        stop = log.index("systemctl stop locksmithd.service")
+        start = log.index("systemctl start locksmithd.service")
+        first_load = next(i for i, l in enumerate(log) if l.startswith("docker load"))
+        up = next(i for i, l in enumerate(log) if l.startswith("docker-compose") and " up -d " in l)
+        self.assertLess(stop, first_load)
+        self.assertLess(up, start)
+        # Started once, at the very end, and not by the policy script before that.
+        self.assertEqual([l for l in log if "locksmithd" in l and ("start" in l or "restart" in l)],
+                         ["systemctl start locksmithd.service"])
+        self.assertIn("locksmithd started again", self.install_log())
+
+    def test_locksmithd_comes_back_after_a_failed_install(self):
+        self.switch({"automatic": True})
+        self.os_release("1.0.0")
+        r = self.install(self.bundle("--mode", "os"), check=False, STUB_UNIT_STATES=GOOD_ON, STUB_FLATCAR_UPDATE_RC=1)
+        self.assertEqual(r.returncode, 1)
+        log = self.stub_log().splitlines()
+        update = next(i for i, l in enumerate(log) if l.startswith("flatcar-update"))
+        self.assertGreater(log.index("systemctl start locksmithd.service"), update)
+        self.assertNotIn("systemctl reboot", log)
+
+    def test_os_update_reboots_without_starting_locksmithd(self):
+        self.switch({"automatic": True})
+        self.os_release("1.0.0")
+        self.install(self.bundle("--mode", "os"), STUB_UNIT_STATES=GOOD_ON)
+        log = self.stub_log()
+        self.assertTrue(log.rstrip().endswith("systemctl reboot"))
+        self.assertNotIn("systemctl start locksmithd", log)
+
+    def test_off_never_holds_or_starts_locksmithd(self):
+        self.install(self.bundle("--mode", "app"))
+        log = self.stub_log()
+        self.assertNotIn("start locksmithd", log)
+        self.assertNotIn("unmask", log)
+        self.assertNotIn("locksmithd", self.install_log())
+
+    # -- 3.5 / 3.6 -----------------------------------------------------------
+
+    def test_os_bundle_never_downgrades(self):
+        self.switch({"automatic": True})
+        self.os_release("9999.1.0")
+        r = self.install(self.bundle("--mode", "os"), STUB_UNIT_STATES=GOOD_ON)
+        log = self.stub_log()
+        self.assertEqual(lines_starting(log, "flatcar-update"), [])
+        self.assertNotIn("systemctl reboot", log)
+        self.assertIn("Flatcar 9999.1.0 is newer than 9999.0.0; no OS update (automatic updates are on)", r.stdout)
+        self.assertIn(" up -d --remove-orphans", log)
+
+    def test_os_bundle_to_a_newer_version(self):
+        self.switch({"automatic": True})
+        self.os_release("9998.5.0")
+        x = self.bundle("--mode", "os")
+        self.install(x, STUB_UNIT_STATES=GOOD_ON)
+        log = self.stub_log()
+        self.assertIn("flatcar-update --to-version 9999.0.0", log)
+        self.assertTrue(log.rstrip().endswith("systemctl reboot"))
+        # 3.6: update-engine is meant to run; nothing masks it again.
+        self.assertEqual(lines_starting(log, "systemctl mask update-engine"), [])
+        self.assertEqual(lines_starting(log, "systemctl stop update-engine"), [])
+
+    def test_off_still_installs_an_older_version(self):
+        # Without the option flatcar.version is what the node runs, so a lower
+        # one is a deliberate step back, as it always was.
+        self.os_release("9999.1.0")
+        self.install(self.bundle("--mode", "os"))
+        log = self.stub_log()
+        self.assertIn("flatcar-update --to-version 9999.0.0", log)
+        self.assertIn("systemctl mask update-engine", log)
 
 
 class Watcher(Scratch):

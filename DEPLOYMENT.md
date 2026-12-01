@@ -27,6 +27,7 @@ the file and the field, for example `nodes/web-1/node.yml: apps[0].images[1].bui
 - [Files, secrets and directories](#files-secrets-and-directories)
 - [Hooks](#hooks)
 - [Data diodes](#data-diodes)
+- [Flatcar's own updates](#flatcars-own-updates)
 - [What reaches the node when](#what-reaches-the-node-when)
 
 ## The directory
@@ -153,6 +154,9 @@ secrets: secrets               # optional: secret overlay onto /
 directories:                   # optional: directories created on the node
   - { path: /var/log/myapp, mode: "0755" }
 
+flatcar_updates:               # optional: let Flatcar update this node itself
+  automatic: false
+
 apps:
   - name: proxy
     compose: compose.d/10-proxy.yml
@@ -189,6 +193,7 @@ apps:
 | `secrets` | no | none | Directory with secrets for this node. |
 | `directories` | no | none | List of `{ path, mode }`: directories created on the node. |
 | `apps` | no | none | The apps of this node, in stack order; see [Apps](#apps). |
+| `flatcar_updates` | no | off | Leave Flatcar's own automatic updates on for this node; see [Flatcar's own updates](#flatcars-own-updates). |
 
 A `mode` is always a **quoted** octal string, `"0755"` or `"755"`. An unquoted `755`
 would be read as a decimal number, so it is refused.
@@ -481,6 +486,90 @@ The builder checks that:
 Any topology of one-way links works this way, for example a ring A → B → C → A of three
 links. What travels over a link is up to the apps.
 
+## Flatcar's own updates
+
+By default a node never updates itself. Flatcar's update services are masked and
+`/etc/flatcar/update.conf` has `SERVER=disabled`, so the OS changes only when you ship an
+os bundle (`--mode os`). For a node behind a data diode that is the only way. A node that
+can reach Flatcar's public update server, such as a VPS, can instead follow its channel
+the way any Flatcar machine does:
+
+```yaml
+flatcar_updates:
+  automatic: true              # default false
+  reboot_window:               # optional; without it the node reboots as soon as an update is staged
+    start: "Sun 04:00"         # "HH:MM" or "Day HH:MM" (Mon … Sun), in quotes
+    length: 1h                 # e.g. 30m, 1h, 1h30m
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `flatcar_updates.automatic` | no | `false` | `true` leaves Flatcar's `update-engine` and `locksmithd` on. |
+| `flatcar_updates.reboot_window.start` | with `reboot_window` | — | When locksmithd may start rebooting: `"04:00"` every day, or `"Sun 04:00"`. Quote it: YAML reads an unquoted `14:00` as a number. |
+| `flatcar_updates.reboot_window.length` | with `reboot_window` | — | How long the window stays open, as a duration such as `30m`, `1h` or `1h30m`. |
+
+A `reboot_window` without `automatic: true` is an error: it would do nothing.
+
+**What the node does with `automatic: true`.** The builder does not add a schedule or a
+policy of its own; it stops switching Flatcar's off, and Flatcar's defaults decide:
+
+- `update-engine` checks the public update server about once an hour, for the channel in
+  `flatcar.channel`, and downloads a new release onto the spare A/B partition.
+- `locksmithd` reboots the node into it as soon as it is staged, or inside the
+  `reboot_window` if you set one. Make sure the node comes back by itself after a reboot.
+- `/etc/flatcar/update.conf` holds only `GROUP=<channel>` (and the window, if set). There
+  is no `SERVER=` and no `REBOOT_STRATEGY=` line, so Flatcar's own defaults apply.
+- `systemd-sysupdate` stays masked; it is a separate update path and not part of this option.
+- While a bundle installs, `locksmithd` is stopped, so a staged update never reboots the
+  node halfway through an install. It starts again when the install ends, whether the
+  install succeeded or not, and the staged update then reboots the node.
+
+**Only on a node that can reach an update server.** `--check` refuses `automatic: true` on
+a node that:
+
+- is the receiving end (`to`) of a diode link, or
+- has no interface that can carry a default route: no interface with `mode: dhcp`,
+  `dhcp4` or `dhcp6`, and none with `gateways`, outside its diode interfaces.
+
+This is necessary but not sufficient. A firewall can still block the node, so check from
+the node that it can reach `https://public.update.flatcar-linux.net`.
+
+**`flatcar.version` and os bundles.** On a node with automatic updates,
+`flatcar.version` in `deployment.yml` is only the version the node was installed with.
+What it runs is whatever its channel last delivered. An os bundle to such a node installs
+its version only when that version is **newer** than the running one; an older one is
+skipped with a line in `/var/log/install.log`, so an os bundle never takes the node back.
+Without the option, an os bundle installs its version whenever it differs from the
+running one, as before.
+
+**Switching a running node.** No reinstall is needed. Every bundle, a bundle of selected
+apps too, puts the node in the state its `node.yml` asks for. To switch on, set
+`automatic: true` and ship any bundle. A node that has had its updates off for a while is
+usually behind its channel, so within about an hour it downloads the current release and
+reboots into it: ship the bundle at a moment when that reboot does no harm. To switch off,
+set `automatic: false` (or remove the key) and ship any bundle. The node stays on the
+version it has reached; bring `flatcar.version` in line with it before the next os bundle,
+or that bundle installs the older version. [MIGRATIE.md](MIGRATIE.md) is the step-by-step
+checklist, with what to verify and what to do when something goes wrong.
+
+**Checking a node.** With the option on, `/var/log/install.log` shows for every bundle:
+
+```
+[install] locksmithd stopped until this install is done
+[install] automatic Flatcar updates are on, as configured
+[install] done
+[install] locksmithd started again
+```
+
+A `WARNING` instead of the second line means the update units are not in the configured
+state. The full report comes from the script in the extracted bundle, which reads the
+setting from the `bundle.env` next to it:
+
+```sh
+sudo bash /opt/deploy/work/<bundle>/lib/disable-auto-updates.sh --verify-only
+update_engine_client -status        # what update-engine is doing right now
+```
+
 ## What reaches the node when
 
 | | USB (`--mode usb`) | Full bundle (`--mode app`, `--mode os`) | Bundle of selected apps (`--mode app --app X`) |
@@ -493,6 +582,7 @@ links. What travels over a link is up to the apps.
 | Secrets of an app | only with `--with-secrets` | all apps | only X |
 | Images | all apps | all apps | only X |
 | Hooks | no | yes (not when an os bundle installs a new Flatcar version) | only X |
+| The update setting (`flatcar_updates`) | yes | yes | yes |
 
 A bundle of selected apps only works for an app that is already on the node. A new app
 reaches a node with a full bundle (or the USB); after that it can be updated on its own.

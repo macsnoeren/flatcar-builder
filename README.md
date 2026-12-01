@@ -52,7 +52,7 @@ build-flatcar.sh <deployment-dir> [--mode usb|os|app] [--node N]... [--app A]...
 | Mode | What it produces | Apps | Reboots the node |
 |---|---|---|---|
 | `--mode usb` (default) | `build/usb/`: Flatcar image, installer, one Ignition config per node, shared image pool | all | n/a — first install only, wipes the disk |
-| `--mode os` | one tar per node: OS update payload + platform + apps | all | yes, into the other A/B partition |
+| `--mode os` | one tar per node: OS update payload + platform + apps | all | yes, into the other A/B partition (not when the node already runs that version, or a newer one with [automatic updates](#os-updates)) |
 | `--mode app` | one tar per node: platform + apps | all | no |
 | `--mode app --app A [--app B]` | one tar per node: only these apps | only A, B | no |
 
@@ -112,9 +112,29 @@ approval (for example a container that checks a signature) is up to the deployme
 
 Before changing anything the bundle's `install.sh` checks the checksums and that the bundle
 was built for this node. An app bundle never reboots the node: only services whose image or
-configuration changed are recreated. An os bundle writes the new Flatcar version to the
-spare A/B partition and reboots into it. Automatic Flatcar updates are disabled on every
-node.
+configuration changed are recreated.
+
+### OS updates
+
+There are two ways a node gets a new Flatcar version, chosen per node in its `node.yml`:
+
+- **By os bundle (the default).** Flatcar's own update services are masked and
+  `/etc/flatcar/update.conf` says `SERVER=disabled`, so the node never updates itself. An
+  os bundle (`--mode os`) writes the version from `deployment.yml` to the spare A/B
+  partition and reboots into it. This is the only way for a node behind a data diode.
+- **By Flatcar itself (`flatcar_updates.automatic: true`).** For a node that can reach
+  Flatcar's update server. The builder leaves `update-engine` and `locksmithd` on with
+  Flatcar's defaults: the node follows its channel, downloads a new release onto the spare
+  partition and reboots into it as soon as it is staged, or inside a `reboot_window` you
+  set. A reboot never interrupts a bundle install, and an os bundle never takes such a node
+  back to an older version. `--check` refuses the option on a node that receives a diode
+  link or has no default route.
+
+Every bundle applies the node's setting, so you can switch a running node either way by
+changing `node.yml` and shipping any bundle; no reinstall. The fields and what to expect are
+in [DEPLOYMENT.md](DEPLOYMENT.md#flatcars-own-updates); switching a running node step by
+step is in [MIGRATIE.md](MIGRATIE.md). The `systemd-sysupdate` update path stays masked
+on every node.
 
 ## Status
 
@@ -122,7 +142,8 @@ Version 0.1.0 ([`VERSION`](VERSION)). The builder side and the node scripts are 
 covered by tests; the manual checks in a VM are still open. Not built yet:
 `os-boot-check.service`, which confirms a new OS partition after an os bundle or falls back
 to the previous one. Until then, treat `--mode os` as
-untested on real nodes.
+untested on real nodes. `flatcar_updates.automatic` is built and tested against stubs, but
+not yet run on a real Flatcar machine: try it on a test node first.
 
 ## Repository layout
 

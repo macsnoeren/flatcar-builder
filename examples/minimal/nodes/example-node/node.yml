@@ -5,6 +5,16 @@ network:
     - name: eth0
       mode: dhcp
 
+# Off by default: the node changes its OS only with an os bundle. A node that can
+# reach Flatcar's update server may follow its channel instead; it then reboots
+# as soon as an update is staged, unless a reboot window is set. Refused on the
+# receiving end of a diode link. See DEPLOYMENT.md, "Flatcar's own updates".
+# flatcar_updates:
+#   automatic: true
+#   reboot_window:
+#     start: "Sun 04:00"
+#     length: 1h
+
 apps:
   - name: web
     compose: compose.d/10-web.yml

@@ -28,6 +28,11 @@ ENABLED_UNITS = ["docker.service", "import-images.service", "compose-stack.servi
 # companion (enabled by default from Flatcar 4515). A mask is the only switch
 # that holds: these are enabled from /usr, where a disable cannot remove the
 # symlink. flatcar-update unmasks update-engine itself for a deliberate update.
+#
+# flatcar_updates.automatic leaves the first two (AUTO_UPDATE_UNITS) alone:
+# they are enabled from /usr already, so not masking them is all it takes. The
+# sysupdate path stays masked either way; it is a separate mechanism and not
+# what that option is about.
 MASKED_UNITS = [
     "update-engine.service",
     "locksmithd.service",
@@ -36,6 +41,13 @@ MASKED_UNITS = [
     "systemd-sysupdate-reboot.service",
     "systemd-sysupdate-reboot.timer",
 ]
+AUTO_UPDATE_UNITS = ["update-engine.service", "locksmithd.service"]
+
+
+def masked_units(node: Node) -> list:
+    if node.auto_updates:
+        return [u for u in MASKED_UNITS if u not in AUTO_UPDATE_UNITS]
+    return list(MASKED_UNITS)
 
 
 class _Dumper(yaml.SafeDumper):
@@ -88,7 +100,7 @@ def config(dep: Deployment, node: Node, tree: Tree, directories: list) -> dict:
         unit_list.append(u)
     for name, body in sorted(units.items()):
         unit_list.append({"name": name, "contents": body})
-    unit_list += [{"name": name, "mask": True} for name in MASKED_UNITS]
+    unit_list += [{"name": name, "mask": True} for name in masked_units(node)]
 
     return {
         "variant": "flatcar",

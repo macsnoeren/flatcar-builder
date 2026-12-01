@@ -130,11 +130,24 @@ def journald_conf(dep: Deployment) -> str:
     return f"[Journal]\nSystemMaxUse={dep.journal_max_use}\nSystemMaxFileSize={dep.journal_max_file_size}\n"
 
 
-def update_conf(dep: Deployment) -> str:
-    # SERVER=disabled is what update-engine reads as "no update server": the
-    # only OS update path is a bundle this node verified. REBOOT_STRATEGY=off
-    # keeps locksmithd from rebooting on its own.
-    return f"GROUP={dep.channel}\nSERVER=disabled\nREBOOT_STRATEGY=off\n"
+def update_conf(dep: Deployment, node: Node) -> str:
+    if not node.auto_updates:
+        # SERVER=disabled is what update-engine reads as "no update server": the
+        # only OS update path is a bundle this node verified. REBOOT_STRATEGY=off
+        # keeps locksmithd from rebooting on its own.
+        return f"GROUP={dep.channel}\nSERVER=disabled\nREBOOT_STRATEGY=off\n"
+    # flatcar_updates.automatic: only the channel, so it stays the one
+    # deployment.yml names. No SERVER= and no REBOOT_STRATEGY=: Flatcar's own
+    # defaults in /usr/share/flatcar/update.conf decide — the public update
+    # server, and a reboot as soon as an update is staged. A reboot window is
+    # written only when node.yml asks for one. The same lines are what
+    # node/lib/disable-auto-updates.sh writes on a running node; keep the two
+    # alike, or a full bundle and an app bundle leave different files behind.
+    text = f"GROUP={dep.channel}\n"
+    if node.reboot_window:
+        text += (f"LOCKSMITHD_REBOOT_WINDOW_START={node.reboot_window.start}\n"
+                 f"LOCKSMITHD_REBOOT_WINDOW_LENGTH={node.reboot_window.length}\n")
+    return text
 
 
 def node_env(node: Node) -> str:
@@ -164,11 +177,11 @@ def app_record(node: Node, app, bundle: str) -> str:
 # Assembly
 # ---------------------------------------------------------------------------
 
-def platform_layer(tree: Tree, dep: Deployment) -> None:
+def platform_layer(tree: Tree, dep: Deployment, node: Node) -> None:
     tree.add_overlay(NODE_DIR / "rootfs", "platform")
     tree.add_text(DAEMON_JSON, daemon_json(dep), "platform")
     tree.add_text(JOURNALD_CONF, journald_conf(dep), "platform")
-    tree.add_text("/etc/flatcar/update.conf", update_conf(dep), "platform")
+    tree.add_text("/etc/flatcar/update.conf", update_conf(dep, node), "platform")
 
 
 def app_layer(tree: Tree, node: Node, app, bundle: str) -> None:
@@ -182,7 +195,7 @@ def app_layer(tree: Tree, node: Node, app, bundle: str) -> None:
 
 def full_tree(dep: Deployment, node: Node, bundle: str) -> Tree:
     tree = Tree()
-    platform_layer(tree, dep)
+    platform_layer(tree, dep, node)
     if dep.common_files:
         tree.add_overlay(dep.common_files, "common")
     if node.files:

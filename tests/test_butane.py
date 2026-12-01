@@ -41,6 +41,26 @@ class Butane(Scratch):
         for name in butane.MASKED_UNITS:
             self.assertTrue(units[name]["mask"], name)
 
+    def test_masks_without_the_option_are_what_they_always_were(self):
+        # Golden: without flatcar_updates all six update
+        # units are masked, in this order, and nothing else is.
+        cfg, _, _ = self.bu()
+        masked = [u["name"] for u in cfg["systemd"]["units"] if u.get("mask")]
+        self.assertEqual(masked, ["update-engine.service", "locksmithd.service", "systemd-sysupdate.service",
+                                  "systemd-sysupdate.timer", "systemd-sysupdate-reboot.service",
+                                  "systemd-sysupdate-reboot.timer"])
+
+    def test_on_leaves_update_engine_and_locksmithd_unmasked(self):
+        cfg, _, _ = self.bu(nodes={"test-node": node(flatcar_updates={"automatic": True})})
+        units = {u["name"]: u for u in cfg["systemd"]["units"]}
+        masked = [u["name"] for u in cfg["systemd"]["units"] if u.get("mask")]
+        self.assertEqual(masked, ["systemd-sysupdate.service", "systemd-sysupdate.timer",
+                                  "systemd-sysupdate-reboot.service", "systemd-sysupdate-reboot.timer"])
+        # Not listed at all: they are enabled from /usr, and an entry without
+        # contents or a mask would only invite someone to add one.
+        self.assertNotIn("update-engine.service", units)
+        self.assertNotIn("locksmithd.service", units)
+
     def test_password_hash(self):
         cfg, _, _ = self.bu(deployment={"access": {"ssh_authorized_keys_files": ["keys/test.pub"],
                                                    "core_password_hash": "$6$salt$hash"}})

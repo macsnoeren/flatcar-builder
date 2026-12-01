@@ -1,7 +1,37 @@
 #!/usr/bin/env bash
-# Stand-in for systemctl: logs and succeeds. 'is-active' answers $STUB_ACTIVE (default 0).
+# Stand-in for systemctl: logs and succeeds.
+#
+#   STUB_ACTIVE=<rc>          exit code of 'is-active' for a unit without a state below (default 0)
+#   STUB_UNIT_STATES="u=e:a"  space-separated unit=enabled:active; 'is-enabled u' prints e,
+#                             'is-active u' prints a (exit 0 only when a is active)
+#   STUB_UNIT_FILES="..."     what 'list-unit-files' prints (printf %b: write \n for a newline)
 echo "systemctl $*" >> "${STUB_LOG:-/dev/null}"
+
+state() {   # state <unit> <1=enabled|2=active>
+  local entry
+  for entry in ${STUB_UNIT_STATES:-}; do
+    if [[ "${entry%%=*}" == "$1" ]]; then
+      local v="${entry#*=}"
+      if [[ "$2" == 1 ]]; then printf '%s\n' "${v%%:*}"; else printf '%s\n' "${v#*:}"; fi
+      return 0
+    fi
+  done
+  return 1
+}
+
 case "${1:-}" in
-  is-active) exit "${STUB_ACTIVE:-0}" ;;
+  is-enabled)
+    state "${2:-}" 1 || true
+    exit 0 ;;
+  is-active)
+    if a="$(state "${2:-}" 2)"; then
+      printf '%s\n' "${a}"
+      [[ "${a}" == active ]] && exit 0
+      exit 3
+    fi
+    exit "${STUB_ACTIVE:-0}" ;;
+  list-unit-files)
+    printf '%b' "${STUB_UNIT_FILES:-}"
+    exit 0 ;;
 esac
 exit 0

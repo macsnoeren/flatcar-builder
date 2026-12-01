@@ -69,8 +69,13 @@ prunes extractions. `install.sh` verifies checksums and that the bundle is for t
 
 - An app bundle never reboots the node, and changed platform units are enabled but not restarted
   (restarting `compose-stack` stops the stack; restarting `watch-install` kills the running install).
-- Automatic Flatcar updates stay masked (`butane.MASKED_UNITS`, `update.conf`, `disable-auto-updates.sh`);
-  the only OS update path is an os bundle.
+- Automatic Flatcar updates stay masked (`butane.MASKED_UNITS`, `update.conf`, `disable-auto-updates.sh`)
+  unless `flatcar_updates.automatic` is set for the node; then `update-engine` and `locksmithd`
+  (`butane.AUTO_UPDATE_UNITS`) run with Flatcar's defaults. `systemd-sysupdate*` stays masked always.
+  `network.validate_auto_updates` refuses the option on a diode receiver or a node without a
+  default route. Without the key, `update.conf`, the masks and `bundle.env` are what they were
+  before the option existed (the golden tests `UpdateConf`, `test_masks_without_the_option_…`,
+  `BundleEnv`); `FLATCAR_AUTO_UPDATES` is written to `bundle.env` only when it is on.
 - `replace_dirs` must be at least two levels deep — checked in `config.py` and again in `update-app.sh`.
 - Node scripts take every path through a `ROOT` prefix (default empty) and call `docker`,
   `docker-compose`, `systemctl`, `flatcar-update` via `PATH`. Tests run them against a scratch `ROOT`

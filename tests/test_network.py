@@ -270,3 +270,78 @@ class Diodes(Net):
         def m(nodes):
             nodes["node-a"]["network"]["interfaces"][0].pop("mode")
         self.refused("has no mode", nodes=ring_nodes(m))
+
+
+class AutoUpdates(Net):
+    """flatcar_updates.automatic only where an update server is reachable."""
+
+    ON = {"automatic": True}
+
+    def check(self, nodes, links=None):
+        self.make(nodes=nodes, deployment={"diode_links": links} if links else None)
+        network.validate_deployment(config.load_deployment(self.dep))
+
+    def refused(self, fragment, nodes, links=None):
+        with self.assertRaises(ConfigError) as cm:
+            self.check(nodes, links)
+        self.assertIn(fragment, str(cm.exception))
+        return str(cm.exception)
+
+    def test_receiver_is_refused(self):
+        import copy
+
+        def m(nodes):
+            nodes["node-b"]["flatcar_updates"] = self.ON
+        msg = self.refused("node-b receives diode link 'ab' and cannot reach an update server",
+                           ring_nodes(m), copy.deepcopy(RING))
+        self.assertIn("nodes/node-b/node.yml: flatcar_updates.automatic", msg)
+
+    def test_receiver_with_an_uplink_is_still_refused(self):
+        # Every ring node has a dhcp 'mgmt' interface; receiving decides.
+        import copy
+
+        def m(nodes):
+            nodes["node-a"]["flatcar_updates"] = self.ON
+        self.refused("node-a receives diode link 'ca'", ring_nodes(m), copy.deepcopy(RING))
+
+    def sender_pair(self, sender_ifaces):
+        link = [{"name": "ab", "from": {"node": "node-a", "interface": "diode-ab", "address": "10.10.1.1/30"},
+                 "to": {"node": "node-b", "interface": "diode-ab", "address": "10.10.1.2/30",
+                        "mac": "02:00:0a:0a:01:02"}}]
+        a = node(network={"interfaces": sender_ifaces + [{"name": "diode-ab"}]}, flatcar_updates=self.ON)
+        b = node(network={"interfaces": [{"name": "diode-ab"}]})
+        return {"node-a": a, "node-b": b}, link
+
+    def test_sender_without_uplink_is_refused(self):
+        nodes, link = self.sender_pair([])
+        self.refused("node-a has no interface that can carry a default route", nodes, link)
+
+    def test_sender_with_dhcp_is_allowed(self):
+        nodes, link = self.sender_pair([iface("eth0", "dhcp")])
+        self.check(nodes, link)
+
+    def test_static_with_gateway_is_allowed(self):
+        self.check({"test-node": node(network={"interfaces": [iface("eth0", "static", ["203.0.113.10/24"],
+                                                                      ["203.0.113.1"])]},
+                                      flatcar_updates=self.ON)})
+
+    def test_static_without_gateway_is_refused(self):
+        self.refused("test-node has no interface that can carry a default route",
+                     {"test-node": node(network={"interfaces": [iface("eth0", "static", ["10.0.0.2/24"])]},
+                                        flatcar_updates=self.ON)})
+
+    def test_plain_node_with_dhcp_is_allowed(self):
+        for mode in ("dhcp", "dhcp4", "dhcp6"):
+            self.check({"test-node": node(network={"interfaces": [iface("eth0", mode)]}, flatcar_updates=self.ON)})
+
+    def test_off_is_never_refused(self):
+        self.check({"test-node": node(network={"interfaces": [iface("eth0", "static", ["10.0.0.2/24"])]})})
+
+    def test_check_stops_with_the_message(self):
+        import copy
+
+        def m(nodes):
+            nodes["node-b"]["flatcar_updates"] = self.ON
+        self.make(nodes=ring_nodes(m), deployment={"diode_links": copy.deepcopy(RING)})
+        r = self.assertRefused("node-b receives diode link 'ab' and cannot reach an update server", "--check")
+        self.assertEqual(r.returncode, 1)

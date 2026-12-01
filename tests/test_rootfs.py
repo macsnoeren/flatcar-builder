@@ -159,3 +159,29 @@ class Directories(Scratch):
         with self.assertRaises(ConfigError) as cm:
             self.dirs([{"path": "/var/x", "mode": "0700"}], [{"path": "/var/x", "mode": "0755"}])
         self.assertIn("/var/x", str(cm.exception))
+
+
+class UpdateConf(Scratch):
+    """/etc/flatcar/update.conf, as the tree carries it."""
+
+    def conf(self, **changes):
+        self.make(nodes={"test-node": node(**changes)})
+        dep = config.load_deployment(self.dep)
+        return rootfs.full_tree(dep, dep.nodes[0], "check").entries["/etc/flatcar/update.conf"].data().decode()
+
+    def test_off_is_what_it_always_was(self):
+        # Golden: a node without flatcar_updates gets exactly the file it got
+        # before the option existed. If this changes, every existing node does.
+        self.assertEqual(self.conf(), "GROUP=stable\nSERVER=disabled\nREBOOT_STRATEGY=off\n")
+
+    def test_on_is_only_the_channel(self):
+        self.assertEqual(self.conf(flatcar_updates={"automatic": True}), "GROUP=stable\n")
+
+    def test_on_with_a_window(self):
+        self.assertEqual(self.conf(flatcar_updates={"automatic": True,
+                                                    "reboot_window": {"start": "Sun 04:00", "length": "1h"}}),
+                         "GROUP=stable\nLOCKSMITHD_REBOOT_WINDOW_START=Sun 04:00\nLOCKSMITHD_REBOOT_WINDOW_LENGTH=1h\n")
+
+    def test_explicit_off_is_the_same_as_no_key(self):
+        self.assertEqual(self.conf(flatcar_updates={"automatic": False}),
+                         "GROUP=stable\nSERVER=disabled\nREBOOT_STRATEGY=off\n")

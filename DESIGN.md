@@ -50,7 +50,7 @@ build-flatcar.sh ../server-deployment --mode usb
 | `/var/log/watch-install.log` | Log of `watch-install.sh`. |
 | `/var/log/install.log` | Log of the bundle's `install.sh` (and the scripts it calls). |
 | `/etc/docker/daemon.json`, `/etc/systemd/journald.conf.d/10-size.conf` | Log caps (default 3×10 MB per container, journal 200 MB; overridable). |
-| `/etc/flatcar/update.conf` + masks | Flatcar never updates on its own, only through a bundle. |
+| `/etc/flatcar/update.conf` + masks | Flatcar never updates on its own, only through a bundle — unless the node sets `flatcar_updates.automatic` (§3.3.1). |
 
 Log files are named after the script that writes them. A logging container that wants to
 collect them mounts `/var/log` (or the individual files) read-only; the platform itself
@@ -105,6 +105,74 @@ and it is masked here. To find out: (a) what happens to a new partition when nob
 it — does it stay, or does the node fall back at the next reboot; (b) which command
 `os-boot-check` uses to mark it (`cgpt add -S 1 …` on the USR partition or
 `update_engine_client`). The rest of the design does not depend on this, but §3.3 does.
+
+### 3.3.1 Per node: Flatcar's own updates (`flatcar_updates.automatic`)
+
+§3.3 is the only OS update path by default, and for a node behind a data diode it is the
+only one possible. A node that can reach Flatcar's update server, such as a VPS, is often
+better off following its channel: it gets security releases without anyone building and
+shipping an os bundle. So a node may opt in, in its `node.yml`:
+
+```yaml
+flatcar_updates:
+  automatic: true            # default false
+  reboot_window:             # optional; NOT the default
+    start: "Sun 04:00"       # locksmithd's format: "[Day ]HH:MM"
+    length: 1h               # a Go duration
+```
+
+**Principle: when it is on, Flatcar's own defaults decide.** The builder stops switching
+things off and adds no schedule, policy or mechanism of its own. Out of the box that means:
+`update-engine` checks the public server about once an hour and downloads a new release of
+the channel onto the free partition, and `locksmithd` reboots into it as soon as it is
+staged (or inside the window, if one is set).
+
+| | off (default) | on |
+|---|---|---|
+| `/etc/flatcar/update.conf` | `GROUP=<channel>`, `SERVER=disabled`, `REBOOT_STRATEGY=off` | `GROUP=<channel>` (+ `LOCKSMITHD_REBOOT_WINDOW_START/_LENGTH`) |
+| `update-engine`, `locksmithd` | masked | not masked, running (`butane.AUTO_UPDATE_UNITS`) |
+| `systemd-sysupdate*` | masked | masked |
+| `bundle.env` | no `FLATCAR_*` variable | `FLATCAR_AUTO_UPDATES=1` (+ `FLATCAR_REBOOT_WINDOW_*`) |
+| os bundle | installs when the version differs | installs only a **newer** version |
+
+Decisions, and why:
+
+- **`GROUP=` stays, nothing else.** The channel remains the one `deployment.yml` names;
+  without `SERVER=` and `REBOOT_STRATEGY=` Flatcar's defaults in
+  `/usr/share/flatcar/update.conf` apply. `rootfs.update_conf` and
+  `lib/disable-auto-updates.sh` write the same lines, so a full bundle and a bundle of
+  selected apps leave the same file.
+- **Off is byte-for-byte what it was.** `FLATCAR_AUTO_UPDATES` is written only when on; a
+  missing variable means off. A deployment that does not use the option gets the same
+  `update.conf`, masks and `bundle.env` as before it existed (golden tests `UpdateConf`,
+  `test_masks_without_the_option_are_what_they_always_were`, `BundleEnv`).
+- **Every bundle applies the setting.** Ignition runs once, so `install.sh` runs
+  `lib/disable-auto-updates.sh` in every bundle, a bundle of selected apps too. Off:
+  stop, disable, mask, `SERVER=disabled`. On: unmask, enable, and start the two units —
+  `restart` when `update.conf` changed, since both read it at start — because an app bundle
+  never reboots and "on" should not wait for the next boot. Any bundle therefore switches a
+  running node either way; no reinstall. The verification follows the setting: on, the two
+  units must be present and not masked, whether they run at that moment is not judged.
+- **An install is never interrupted.** With the option on, `install.sh` stops `locksmithd`
+  before step 2, so a staged update cannot reboot the node while the policy script or
+  `update-app.sh` runs, and passes `FLATCAR_HOLD_REBOOTS=1` so the policy script leaves it
+  stopped. An EXIT trap starts it again however the install ends, a failed one included;
+  the staged update is applied right after. An os bundle that reboots clears the trap.
+- **No downgrade.** On such a node `flatcar.version` is only the version it was installed
+  with. An os bundle applies its version only when it is newer than the running one
+  (`sort -V`), otherwise it logs why it skipped; `update-os.sh` does not mask
+  `update-engine` again afterwards.
+- **Refused where no update server can be reached** (`network.validate_auto_updates`, run
+  with the other network checks because only there are the diode roles known): on the
+  receiving end of any diode link, and on a node without an interface that can carry a
+  default route (`dhcp`/`dhcp4`/`dhcp6` or `gateways`, diode interfaces excluded). Switched on
+  behind a diode by mistake, `update-engine` would retry forever with nobody watching. A
+  firewall can still block a node that passes; that is the operator's to check.
+- **`systemd-sysupdate` stays out of scope.** It is a separate (sysext) update path and stays
+  masked either way; it can get its own option.
+- **A/B marking.** Presumably `update-engine` marks a boot it staged as successful by
+  itself, so such a node needs no `os-boot-check`, and only a boot that fails outright
+  falls back. **Not verified yet**; see §10.
 
 ## 4. Deployment directory
 
@@ -193,6 +261,9 @@ network:
       gateways:  [2001:41d0:305:2100::1]
       dns:       [1.1.1.1, 2606:4700:4700::1111]
       options:   []            # onlink | ra | nocarrier
+
+flatcar_updates:               # optional, §3.3.1; default off
+  automatic: true
 
 compose:
   project: neo                 # default: the node name
@@ -384,7 +455,7 @@ installed, `systemctl daemon-reload` and `enable`, but **not** restarted: restar
 configuration and for the docker log cap; the journal cap takes effect immediately.
 
 The USB contains no OS payload: an empty machine gets the image itself, and an OS update
-always goes through an os bundle.
+always goes through an os bundle — unless the node has `flatcar_updates.automatic` (§3.3.1).
 
 ### 5.1 Selected apps
 
@@ -409,7 +480,8 @@ On the node:
 install.sh                 entrypoint for the watcher (must be at the root)
 MANIFEST.json              node, mode, apps, services per app, images, flatcar version,
                            build time, version + git commit (+ dirty) of builder and deployment
-bundle.env                 the same for install.sh (BUNDLE, NODE, MODE, PARTIAL, APPS, …)
+bundle.env                 the same for install.sh (BUNDLE, NODE, MODE, PARTIAL, APPS, …;
+                           FLATCAR_AUTO_UPDATES only when the node has it on, §3.3.1)
 rootfs/                    → /   full: the whole tree from §4.3, including /opt/compose and the
                                  app files; selected apps: only their files,
                                  compose parts and app file
@@ -544,6 +616,22 @@ hang it back in as a submodule.
 
 - **A/B marking** (§3.3) — first find out in a VM how a boot is marked successful when
   `update-engine` is masked.
+- **`flatcar_updates.automatic` in a VM** (§3.3.1) — built and covered by tests, not yet run
+  on a real Flatcar. To check, on a VM with internet:
+  1. A fresh install with the option: `update-engine` and `locksmithd` enabled and active
+     without an explicit `enable` in Ignition; sysupdate masked; `update.conf` as in §3.3.1.
+  2. locksmithd without etcd and without `REBOOT_STRATEGY` reboots as soon as an update is
+     staged. If not, `rootfs.update_conf` and the policy script write `REBOOT_STRATEGY=reboot`.
+  3. A VM installed with the option off gets one `--app` bundle with it on: unmasked,
+     `update.conf` changed, a download and a reboot within the hour. Then off again: masked,
+     `SERVER=disabled`, and it stays on the new version.
+  4. With an update staged (`UPDATE_STATUS_UPDATED_NEED_REBOOT`), a bundle with a slow hook:
+     the reboot waits until the install is done, and the update is not lost by stopping and
+     starting locksmithd.
+  5. After an automatic update and reboot the new partition is marked successful
+     (`cgpt show`) and stays after another reboot. Record who marks it.
+  6. An os bundle with an older version than the running one is skipped, without a reboot.
+  7. The manual rollback in `MIGRATIE.md` (`cgpt prioritize …`) works as written.
 - **Distribution** (§8) — confirm proposal b (submodule), and whether this repo becomes the
   JMNL deployment repo.
 - **Data diodes** (§4.4) — confirm the assumptions: every arrow is its own physical diode

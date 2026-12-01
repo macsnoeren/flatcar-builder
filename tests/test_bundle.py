@@ -145,3 +145,58 @@ class OsBundle(Base):
                                http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9")
         self.assertIn("flatcar_production_update.gz", r.stderr)
         self.assertIn("update.release.flatcar-linux.net", r.stderr)
+
+
+class BundleEnv(Base):
+    """bundle.env of a node without flatcar_updates."""
+
+    def env_of(self, *args):
+        before = set(self.bundles())
+        self.assertBuilds(*args)
+        tar = (set(self.bundles()) - before).pop()
+        return tar.stem, (self.extract(tar) / "bundle.env").read_text()
+
+    def test_full_bundle_is_what_it_always_was(self):
+        self.stack()
+        name, env = self.env_of("--mode", "app")
+        self.assertEqual(env, f"BUNDLE='{name}'\nNODE='test-node'\nMODE='app'\nPARTIAL='0'\nAPPS='web db api'\n")
+
+    def test_app_bundle_is_what_it_always_was(self):
+        self.stack()
+        name, env = self.env_of("--mode", "app", "--app", "db")
+        self.assertEqual(env, f"BUNDLE='{name}'\nNODE='test-node'\nMODE='app'\nPARTIAL='1'\nAPPS='db'\n")
+
+    def stack_with(self, value):
+        self.stack()
+        n = stack_node(flatcar_updates=value)
+        self.write("nodes/test-node/node.yml", __import__("yaml").safe_dump(n, sort_keys=False))
+
+    def sourced(self, env, var):
+        p = self.tmp / "bundle.env"
+        p.write_text(env)
+        return subprocess.run(["bash", "-c", f'source "{p}"; printf %s "${{{var}-unset}}"'],
+                              capture_output=True, text=True).stdout
+
+    def test_on_in_a_full_bundle(self):
+        self.stack_with({"automatic": True})
+        name, env = self.env_of("--mode", "app")
+        self.assertEqual(env, f"BUNDLE='{name}'\nNODE='test-node'\nMODE='app'\nPARTIAL='0'\nAPPS='web db api'\n"
+                              "FLATCAR_AUTO_UPDATES='1'\n")
+        self.assertEqual(self.sourced(env, "FLATCAR_REBOOT_WINDOW_START"), "unset")
+
+    def test_on_in_an_app_bundle(self):
+        self.stack_with({"automatic": True})
+        _, env = self.env_of("--mode", "app", "--app", "db")
+        self.assertIn("FLATCAR_AUTO_UPDATES='1'\n", env)
+
+    def test_window_survives_source(self):
+        self.stack_with({"automatic": True, "reboot_window": {"start": "Sun 04:00", "length": "1h30m"}})
+        _, env = self.env_of("--mode", "app", "--app", "db")
+        self.assertEqual(self.sourced(env, "FLATCAR_AUTO_UPDATES"), "1")
+        self.assertEqual(self.sourced(env, "FLATCAR_REBOOT_WINDOW_START"), "Sun 04:00")
+        self.assertEqual(self.sourced(env, "FLATCAR_REBOOT_WINDOW_LENGTH"), "1h30m")
+
+    def test_explicit_off_writes_nothing(self):
+        self.stack_with({"automatic": False})
+        _, env = self.env_of("--mode", "app")
+        self.assertNotIn("FLATCAR_", env)

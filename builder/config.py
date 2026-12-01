@@ -28,6 +28,14 @@ ARCHES = ("amd64-usr", "arm64-usr")
 NET_MODES = ("dhcp", "dhcp4", "dhcp6", "static")
 NET_OPTIONS = ("onlink", "ra", "nocarrier")
 
+# locksmithd's own formats for LOCKSMITHD_REBOOT_WINDOW_START / _LENGTH: an
+# optional English three-letter day and a 24-hour time, and a Go duration. A
+# value locksmithd cannot parse makes it ignore the window and reboot at once,
+# which is exactly what someone who set a window did not want — so it is
+# checked here, not on the node.
+REBOOT_WINDOW_START_RE = r"((Mon|Tue|Wed|Thu|Fri|Sat|Sun) )?([01]\d|2[0-3]):[0-5]\d"
+REBOOT_WINDOW_LENGTH_RE = r"(?=\d)(\d+h)?(\d+m)?(\d+s)?"
+
 
 @dataclass
 class Image:
@@ -99,6 +107,12 @@ class Interface:
 
 
 @dataclass
+class RebootWindow:
+    start: str
+    length: str
+
+
+@dataclass
 class Node:
     name: str
     dir: Path
@@ -110,6 +124,12 @@ class Node:
     secrets: Optional[Path]
     directories: list
     apps: list
+    # flatcar_updates: off unless node.yml says so. On means Flatcar's own
+    # update-engine and locksmithd are left running, with Flatcar's defaults;
+    # network.validate_deployment refuses it on a node that cannot reach an
+    # update server.
+    auto_updates: bool = False
+    reboot_window: Optional[RebootWindow] = None
 
     def app(self, name: str) -> Optional[App]:
         return next((a for a in self.apps if a.name == name), None)
@@ -308,7 +328,7 @@ def _load_link(raw, ctx: Ctx) -> DiodeLink:
 # ---------------------------------------------------------------------------
 
 NODE_KEYS = {"hostname", "install_device", "network", "compose", "files", "secrets",
-             "directories", "apps"}
+             "directories", "apps", "flatcar_updates"}
 
 
 def load_node(node_dir: Path) -> Node:
@@ -336,6 +356,7 @@ def load_node(node_dir: Path) -> Node:
     project = get_str(c, "project", cc, default=_project_name(name), pattern=r"[a-z0-9][a-z0-9_-]*")
 
     directories = _load_directories(d, ctx)
+    auto_updates, reboot_window = _load_flatcar_updates(d, ctx)
 
     ac = ctx.child("apps")
     apps = [_load_app(raw, ac.item(i), node_dir) for i, raw in enumerate(as_list(d.get("apps"), ac))]
@@ -356,7 +377,39 @@ def load_node(node_dir: Path) -> Node:
         secrets=local_dir(d, "secrets", ctx, node_dir),
         directories=directories,
         apps=apps,
+        auto_updates=auto_updates,
+        reboot_window=reboot_window,
     )
+
+
+def _load_flatcar_updates(d: dict, ctx: Ctx):
+    """(automatic, reboot_window) from flatcar_updates; (False, None) without it."""
+    fc = ctx.child("flatcar_updates")
+    f = as_map(d.get("flatcar_updates"), fc, {"automatic", "reboot_window"})
+    automatic = get_bool(f, "automatic", fc, default=False)
+    if f.get("reboot_window") is None:
+        return automatic, None
+    wc = fc.child("reboot_window")
+    if not automatic:
+        # A window on a node whose updates are off does nothing at all; someone
+        # who wrote one expected it to matter.
+        raise wc.fail("only has a meaning with 'automatic: true'; without it this node never updates by itself")
+    w = as_map(f["reboot_window"], wc, {"start", "length"}, required=("start", "length"))
+    if isinstance(w["start"], int) and not isinstance(w["start"], bool):
+        # YAML 1.1 reads an unquoted 14:00 as the base-60 number 840.
+        raise wc.child("start").fail(f"was read as the number {w['start']}; put the time in quotes, "
+                                     "e.g. start: \"14:00\"")
+    try:
+        start = get_str(w, "start", wc, pattern=REBOOT_WINDOW_START_RE)
+    except ConfigError:
+        raise wc.child("start").fail(f"{w['start']!r} is not a time locksmithd understands; "
+                                     "write \"HH:MM\" or \"Day HH:MM\", e.g. \"Sun 04:00\"") from None
+    try:
+        length = get_str(w, "length", wc, pattern=REBOOT_WINDOW_LENGTH_RE)
+    except ConfigError:
+        raise wc.child("length").fail(f"{w['length']!r} is not a duration locksmithd understands; "
+                                      "write e.g. 1h, 30m or 1h30m") from None
+    return automatic, RebootWindow(start=start, length=length)
 
 
 def _project_name(node_name: str) -> str:

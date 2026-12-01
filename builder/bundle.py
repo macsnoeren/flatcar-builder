@@ -167,6 +167,16 @@ def build(dep: Deployment, node: Node, mode: str, apps, tars: dict, work: Path, 
     }
     if mode == "os":
         env["TARGET_FLATCAR_VERSION"] = flatcar_version
+    # Written ONLY when the option is on: a missing FLATCAR_AUTO_UPDATES means
+    # off to the node scripts, so a node without flatcar_updates gets the same
+    # bundle.env as before the option existed. Every bundle carries it, a
+    # bundle of selected apps too: it is how a running node is switched, since
+    # its ignition ran only once (node/lib/disable-auto-updates.sh).
+    if node.auto_updates:
+        env["FLATCAR_AUTO_UPDATES"] = "1"
+        if node.reboot_window:
+            env["FLATCAR_REBOOT_WINDOW_START"] = node.reboot_window.start
+            env["FLATCAR_REBOOT_WINDOW_LENGTH"] = node.reboot_window.length
     _write_env(root / "bundle.env", env)
 
     manifest = {

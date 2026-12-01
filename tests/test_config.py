@@ -116,6 +116,76 @@ class NodeFile(Scratch):
             self.load_node(directories=[{"path": "var/x", "mode": "0755"}])
 
 
+class FlatcarUpdates(Scratch):
+    """flatcar_updates in node.yml."""
+
+    def load_node(self, value):
+        self.make(nodes={"test-node": node(flatcar_updates=value)})
+        return config.load_deployment(self.dep).nodes[0]
+
+    def refused(self, value, *fragments):
+        with self.assertRaises(ConfigError) as cm:
+            self.load_node(value)
+        for f in fragments:
+            self.assertIn(f, str(cm.exception))
+
+    def test_default_is_off(self):
+        self.make()
+        n = config.load_deployment(self.dep).nodes[0]
+        self.assertFalse(n.auto_updates)
+        self.assertIsNone(n.reboot_window)
+
+    def test_automatic_is_read(self):
+        n = self.load_node({"automatic": True})
+        self.assertTrue(n.auto_updates)
+        self.assertIsNone(n.reboot_window)
+        self.assertFalse(self.load_node({"automatic": False}).auto_updates)
+
+    def test_unknown_sub_key(self):
+        self.refused({"automatic": True, "when": "always"}, "node.yml: flatcar_updates", "unknown key(s) when")
+
+    def test_automatic_must_be_a_bool(self):
+        self.refused({"automatic": "yes"}, "flatcar_updates.automatic", "expected true or false")
+
+    def test_not_a_mapping(self):
+        self.refused(True, "flatcar_updates", "expected a mapping")
+
+    def test_reboot_window_is_read(self):
+        for start in ("Sun 04:00", "04:00", "23:59"):
+            for length in ("1h", "30m", "1h30m", "90s"):
+                n = self.load_node({"automatic": True, "reboot_window": {"start": start, "length": length}})
+                self.assertEqual((n.reboot_window.start, n.reboot_window.length), (start, length))
+
+    def test_bad_start(self):
+        for bad in ("Sun 4:00", "sun 04:00", "24:00", "Sunday 04:00", "04:00 Sun", ""):
+            self.refused({"automatic": True, "reboot_window": {"start": bad, "length": "1h"}},
+                         "flatcar_updates.reboot_window.start")
+
+    def test_unquoted_time_is_explained(self):
+        self.make(nodes={"test-node": node()})
+        self.write("nodes/test-node/node.yml", self.dep.joinpath("nodes/test-node/node.yml").read_text()
+                   + "flatcar_updates:\n  automatic: true\n  reboot_window:\n    start: 14:00\n    length: 1h\n")
+        with self.assertRaises(ConfigError) as cm:
+            config.load_deployment(self.dep)
+        self.assertIn("reboot_window.start: was read as the number 840; put the time in quotes", str(cm.exception))
+
+    def test_bad_length(self):
+        for bad in ("", "h", "1d", "1h 30m", "90", "-1h"):
+            self.refused({"automatic": True, "reboot_window": {"start": "04:00", "length": bad}},
+                         "flatcar_updates.reboot_window.length")
+
+    def test_both_window_fields_are_required(self):
+        self.refused({"automatic": True, "reboot_window": {"start": "04:00"}},
+                     "flatcar_updates.reboot_window.length: is required")
+        self.refused({"automatic": True, "reboot_window": {"length": "1h"}},
+                     "flatcar_updates.reboot_window.start: is required")
+
+    def test_window_without_automatic(self):
+        for value in ({"reboot_window": {"start": "04:00", "length": "1h"}},
+                      {"automatic": False, "reboot_window": {"start": "04:00", "length": "1h"}}):
+            self.refused(value, "flatcar_updates.reboot_window", "only has a meaning with 'automatic: true'")
+
+
 class NodeSelection(Scratch):
     def test_default_is_every_directory_in_nodes(self):
         self.make(nodes={"b": node(), "a": node()})
