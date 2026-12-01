@@ -108,7 +108,10 @@ An installed node is only ever updated with a bundle. Place `<name>.tar` in `/op
 on the node and then `<name>.tar.approved` next to it. `watch-install.service` installs
 each approved bundle exactly once, writes `<name>.tar.installed` with the outcome, and logs
 to `/var/log/watch-install.log` and `/var/log/install.log`. Who places the tar and the
-approval (for example a container that checks a signature) is up to the deployment.
+approval (for example a container that checks a signature) is up to the deployment, and so
+is clearing them away afterwards. The bundle is unpacked into `/opt/deploy/work/<name>`,
+and that copy, as large as the bundle, is removed as soon as `<name>.tar` is gone; at most
+three are kept in any case.
 
 Before changing anything the bundle's `install.sh` checks the checksums and that the bundle
 was built for this node. An app bundle never reboots the node: only services whose image or

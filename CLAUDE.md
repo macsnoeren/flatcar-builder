@@ -62,7 +62,7 @@ parts are copied to `/opt/compose/compose.d/` by file name. Nodes never reach a 
 
 **On the node.** `watch-install.sh` polls `/opt/deploy` for `<name>.tar` + `<name>.tar.approved`, writes
 the `.installed` marker *before* running the bundle's `install.sh` (one approval = one attempt), and
-prunes extractions. `install.sh` verifies checksums and that the bundle is for this node, then
+prunes extractions (one goes when its `<name>.tar` is gone, and at most `KEEP_WORK_DIRS` stay). `install.sh` verifies checksums and that the bundle is for this node, then
 `update-app.sh`, then (os mode) `update-os.sh` + reboot into the other A/B partition.
 
 ## Invariants to keep

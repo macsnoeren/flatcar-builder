@@ -586,13 +586,35 @@ class Watcher(Scratch):
         self.assertIn("FAILED: install.sh exited 7", (self.deploy / "b4.tar.installed").read_text())
 
     def test_pruning_keeps_three(self):
+        # Their archives are still there (not yet cleared away), so only the cap applies.
         work = self.deploy / "work"
         for i in range(5):
             d = work / f"old{i}"
             d.mkdir(parents=True)
             os.utime(d, (1000 + i, 1000 + i))
+            (self.deploy / f"old{i}.tar").write_text("")
         self.watch()
         self.assertEqual(sorted(p.name for p in work.iterdir()), ["old2", "old3", "old4"])
+
+    def test_extraction_goes_with_its_archive(self):
+        work = self.deploy / "work"
+        (work / "gone").mkdir(parents=True)
+        (work / "gone/install.sh").write_text("big\n")
+        (work / "kept").mkdir()
+        (self.deploy / "kept.tar").write_text("")
+        self.watch()
+        self.assertEqual(sorted(p.name for p in work.iterdir()), ["kept"])
+        self.assertIn("cleaned up 1 extracted bundle(s) from", self.watch_log.read_text())
+
+    def test_installed_bundle_is_cleared_once_its_archive_is(self):
+        self.tar("b5", "exit 0\n")
+        (self.deploy / "b5.tar.approved").touch()
+        self.watch()
+        self.assertTrue((self.deploy / "work/b5").is_dir())        # kept while the archive is there
+        for f in ("b5.tar", "b5.tar.approved", "b5.tar.installed"):  # what the intake's janitor removes
+            (self.deploy / f).unlink()
+        self.watch()
+        self.assertFalse((self.deploy / "work/b5").exists())
 
     def test_no_network_logging(self):
         self.assertNotIn("nc ", WATCH.read_text())

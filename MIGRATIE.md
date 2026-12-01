@@ -79,7 +79,7 @@ The install log (`/var/log/install.log`) has these lines, and no `WARNING`:
 [install] locksmithd started again
 ```
 
-For the full report, run the policy script from the extracted bundle. It reads the setting from the `bundle.env` next to it:
+For the full report, run the policy script from the extracted bundle. It reads the setting from the `bundle.env` next to it. The extraction in `/opt/deploy/work/` stays only as long as the bundle's `.tar` is in `/opt/deploy`, so run it soon after the install:
 
 ```sh
 sudo bash /opt/deploy/work/<bundle>/lib/disable-auto-updates.sh --verify-only

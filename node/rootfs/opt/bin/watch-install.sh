@@ -19,10 +19,26 @@
 # Who places the archive and the approval is not this script's business; on a
 # node that is typically a container that verified the bundle's signature.
 #
-# Extractions are pruned to the KEEP_WORK_DIRS (default 3) most recent ones,
-# before the next extraction and once at start; the last few are kept because
-# after a failed install the extracted tree is what an operator looks at.
-# KEEP_WORK_DIRS=0 disables the pruning.
+# Extractions in WORK_DIR (as large as the bundle: its images) are removed by
+# two rules:
+#
+#   * An extraction lives exactly as long as its archive. Once '<name>.tar' is
+#     gone from DEPLOY_DIR, 'WORK_DIR/<name>' goes too, on the next poll. Whoever
+#     places the archives is expected to clear them away after a while (the
+#     firmware intake's janitor does, after 2h by default, and it deliberately
+#     skips directories); without this rule the archive disappeared and its
+#     unpacked copy, just as large, stayed behind for good. Until then the tree
+#     is still there, which is the window in which an operator looks at a
+#     failed install.
+#   * A cap of KEEP_WORK_DIRS (default 3) most recent extractions, the fresh one
+#     included, enforced before a new bundle is unpacked so the space of the
+#     old ones is free when it lands. It only matters when several bundles
+#     arrive while their archives are still there, or when nothing clears the
+#     archives. KEEP_WORK_DIRS=0 disables the cap (the first rule stays).
+#
+# Both also run once at start. That is where they take effect after an os
+# bundle: install.sh reboots the node, so the watcher that unpacked it never
+# gets past running it, and the one that comes back up clears it away.
 #
 # Logs go to stdout (the journal) and to LOG_FILE. Nothing goes over the network.
 #
@@ -66,6 +82,23 @@ prune_work_dirs() {
                  | sort -rn | tail -n "+$((KEEP_WORK_DIRS + 1))" | cut -f2-)
     if [ "${removed}" -gt 0 ]; then
         log "cleaned up ${removed} old extracted bundle(s) from ${WORK_DIR} (keeping the ${KEEP_WORK_DIRS} most recent)"
+    fi
+    return 0
+}
+
+# prune_orphaned_work_dirs removes every extraction in WORK_DIR whose archive
+# '<name>.tar' is no longer in DEPLOY_DIR (see the header). The bundle being
+# installed is never one of them: one bundle is handled at a time and its
+# archive is still there while it is. Runs every poll: one directory listing.
+prune_orphaned_work_dirs() {
+    local removed=0 dir
+    while IFS= read -r dir; do
+        [ -n "${dir}" ] || continue
+        [ -e "${DEPLOY_DIR}/${dir}.tar" ] && continue
+        rm -rf "${WORK_DIR:?}/${dir}" && removed=$((removed + 1))
+    done < <(find "${WORK_DIR}" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null)
+    if [ "${removed}" -gt 0 ]; then
+        log "cleaned up ${removed} extracted bundle(s) from ${WORK_DIR} whose archive is gone"
     fi
     return 0
 }
@@ -118,9 +151,11 @@ install_one() {
 
 mkdir -p "${DEPLOY_DIR}" "${WORK_DIR}" "$(dirname "${LOG_FILE}")"
 log "watching ${DEPLOY_DIR} (delay=${DELAY}s, install-script=${INSTALL_SCRIPT}, keep-work-dirs=${KEEP_WORK_DIRS})"
+prune_orphaned_work_dirs
 prune_work_dirs
 
 while true; do
+    prune_orphaned_work_dirs
     shopt -s nullglob
     for archive in "${DEPLOY_DIR}"/*.tar; do
         install_one "${archive}"

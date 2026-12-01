@@ -563,7 +563,9 @@ checklist, with what to verify and what to do when something goes wrong.
 
 A `WARNING` instead of the second line means the update units are not in the configured
 state. The full report comes from the script in the extracted bundle, which reads the
-setting from the `bundle.env` next to it:
+setting from the `bundle.env` next to it. The extraction stays only as long as its
+`<name>.tar` is in `/opt/deploy`; after that, extract the bundle again or run the check
+from the next one:
 
 ```sh
 sudo bash /opt/deploy/work/<bundle>/lib/disable-auto-updates.sh --verify-only

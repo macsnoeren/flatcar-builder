@@ -40,7 +40,7 @@ build-flatcar.sh ../server-deployment --mode usb
 | `import-images.service` | Loads `/opt/images/*.tar` into docker at boot. |
 | `os-boot-check.service` | After an OS update: confirms the new partition or falls back (§3.3). **Not built yet** (waits for TASKS 5.1). |
 | `/opt/deploy/` | The directory the watcher watches. |
-| `/opt/deploy/work/` | Extracted bundles (last 3 kept). |
+| `/opt/deploy/work/` | Extracted bundles: each one as long as its `<name>.tar`, at most 3. |
 | `/opt/compose/compose.yml`, `compose.d/` | The node's stack. |
 | `/opt/images/` | Image tars. |
 | `/opt/bin/docker-compose`, `/opt/bin/watch-install.sh`, `/opt/bin/health-check.sh` | Platform binaries. |
@@ -74,7 +74,11 @@ Belongs to the platform and watches `/opt/deploy`:
 - `<name>.tar.installed` is written **before** the installation (one approval = one
   attempt, even if the installation reboots the node);
 - extract into `/opt/deploy/work/<name>`, run `install.sh` from its root;
-- clean up old extracted bundles (`KEEP_WORK_DIRS`, default 3).
+- clean up extracted bundles, as large as the bundle itself: an extraction goes as soon as
+  its `<name>.tar` is gone from `/opt/deploy` (on neo the intake's janitor removes the tar,
+  `.approved` and `.installed` after 2h, and skips directories on purpose), and at most
+  `KEEP_WORK_DIRS` (default 3) are kept. Both rules also run at start, which is where they
+  take effect after an os bundle rebooted the node.
 
 It logs to stdout (journald) and to `/var/log/watch-install.log`, not to the network.
 Whoever places the tar and the `.approved` file (on neo: the firmware-update containers
